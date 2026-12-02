@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "brine-ed25519"
-version = "0.10.0"
+version = "1.0.0"
 dependencies = [
  "curve25519-dalek",
  "sha2 0.10.9",
@@ -491,12 +491,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "brine-ed25519-test"
+name = "brine-ed25519-batch-verify"
 version = "0.1.0"
 dependencies = [
  "brine-ed25519",
+ "curve25519-dalek",
  "mollusk-svm",
  "pinocchio",
+ "sha2 0.10.9",
+ "solana-account",
  "solana-address",
  "solana-instruction",
 ]

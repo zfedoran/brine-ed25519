@@ -1,18 +1,15 @@
 [package]
-name = "brine-ed25519-test"
+name = "brine-ed25519-hello-world"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
 [lib]
-name = "brine_ed25519_test"
+name = "brine_ed25519_hello_world"
 crate-type = ["cdylib", "lib"]
 
-[features]
-fast-sha512 = ["brine-ed25519/fast-sha512"]
-
 [dependencies]
-brine-ed25519 = { path = "../" }
+brine-ed25519 = { path = "../../" }
 pinocchio = "0.11.1"
 
 [dev-dependencies]

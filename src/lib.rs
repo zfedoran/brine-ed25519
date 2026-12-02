@@ -1,12 +1,13 @@
 #![no_std]
 
 mod curve;
-pub mod hasher;
 mod scalar;
+mod sha512;
 
-use crate::curve::multiscalar_multiply_edwards;
-use crate::hasher::Hasher;
+use crate::curve::multiscalar_multiply_edwards_into;
 use crate::scalar::scalar_from_bytes_mod_order_wide_into;
+use crate::sha512::hash_challenge_into;
+use core::mem::MaybeUninit;
 pub use solana_address::Address;
 use solana_program_error::ProgramError;
 
@@ -21,62 +22,17 @@ const NEG_G: [u8; 32] = [
     102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 230,
 ];
 
-/// The hash implementation used by [`verify`]: the `sol_sha512` syscall
-/// (SIMD-0512) on Solana targets, the in-program `FastSha512` when the
-/// `fast-sha512` feature opts out of the syscall, and the software `sha2`
-/// implementation on host builds.
-#[cfg(all(
-    any(target_arch = "bpf", target_os = "solana"),
-    not(feature = "fast-sha512")
-))]
-type DefaultHasher = crate::hasher::Sha512Syscall;
-#[cfg(all(
-    any(target_arch = "bpf", target_os = "solana"),
-    feature = "fast-sha512"
-))]
-type DefaultHasher = crate::hasher::FastSha512;
-#[cfg(not(any(target_arch = "bpf", target_os = "solana")))]
-type DefaultHasher = crate::hasher::Sha512;
-
-/// Verify an ed25519 signature over a vectored message.
+/// Verify an Ed25519 signature over a vectored message.
 ///
 /// Point encodings are validated according to RFC 8032. This uses the
 /// RFC-permitted cofactorless verification equation, so canonical small-order
 /// points are not rejected. Use [`verify_strict`] when that additional check
 /// is required.
 ///
-/// On Solana targets the challenge hash `H(R || A || M)` is computed via the
-/// `sol_sha512` syscall
-/// ([SIMD-0512](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0512-sha512-syscall.md)),
-/// which requires the `enable_sha512_syscall` feature gate
-/// (`s512oDwgx8hjMnaQjXfqqrZroVj4HvC6TkN3iSSWXCh`) to be active on the
-/// target cluster. On clusters without the gate (or other SVM runtimes
-/// without the syscall), build with the `fast-sha512` feature to hash
-/// in-program instead. Host builds always hash in software.
+/// On Solana targets, the challenge hash `H(R || A || M)` is computed via the
+/// `sol_sha512` syscall and the curve check via `sol_curve_multiscalar_mul`.
 #[inline(always)]
 pub fn verify(pubkey: &Address, sig: &Signature, messages: &[&[u8]]) -> Result<(), ProgramError> {
-    verify_with_hasher::<DefaultHasher>(pubkey, sig, messages)
-}
-
-/// Strictly verify an ed25519 signature, rejecting small-order public keys and
-/// `R` values. This matches the Solana ed25519 precompile's point checks.
-#[inline(always)]
-pub fn verify_strict(
-    pubkey: &Address,
-    sig: &Signature,
-    messages: &[&[u8]],
-) -> Result<(), ProgramError> {
-    verify_with_hasher_strict::<DefaultHasher>(pubkey, sig, messages)
-}
-
-/// Verify a signature using the provided hash implementation and RFC 8032
-/// point decoding rules, without additional small-order rejection.
-#[inline(always)]
-pub fn verify_with_hasher<H: Hasher>(
-    pubkey: &Address,
-    sig: &Signature,
-    messages: &[&[u8]],
-) -> Result<(), ProgramError> {
     // SAFETY: first 32 bytes of [u8; 64] is a valid [u8; 32].
     let sig_r: &[u8; 32] = unsafe { &*(sig.as_ptr() as *const [u8; 32]) };
     // SAFETY: Address is #[repr(transparent)] over [u8; 32].
@@ -84,14 +40,18 @@ pub fn verify_with_hasher<H: Hasher>(
 
     validate_point_encodings(pubkey_bytes, sig_r)?;
 
-    let challenge = challenge::<H>(sig_r, pubkey, messages);
+    let mut challenge = MaybeUninit::<[u8; 64]>::uninit();
+    hash_challenge_into(sig_r, pubkey_bytes, messages, &mut challenge)?;
+    // SAFETY: hash_challenge_into initialized all 64 bytes on Ok(()).
+    let challenge = unsafe { challenge.assume_init_ref() };
 
-    verify_prehashed_unchecked(pubkey, sig, &challenge)
+    verify_prehashed_unchecked(pubkey, sig, challenge)
 }
 
-/// Strictly verify a signature using the provided hash implementation.
+/// Strictly verify an Ed25519 signature, rejecting small-order public keys and
+/// `R` values. This matches the Solana Ed25519 precompile's point checks.
 #[inline(always)]
-pub fn verify_with_hasher_strict<H: Hasher>(
+pub fn verify_strict(
     pubkey: &Address,
     sig: &Signature,
     messages: &[&[u8]],
@@ -103,9 +63,12 @@ pub fn verify_with_hasher_strict<H: Hasher>(
 
     validate_points_strict(pubkey_bytes, sig_r)?;
 
-    let challenge = challenge::<H>(sig_r, pubkey, messages);
+    let mut challenge = MaybeUninit::<[u8; 64]>::uninit();
+    hash_challenge_into(sig_r, pubkey_bytes, messages, &mut challenge)?;
+    // SAFETY: hash_challenge_into initialized all 64 bytes on Ok(()).
+    let challenge = unsafe { challenge.assume_init_ref() };
 
-    verify_prehashed_unchecked(pubkey, sig, &challenge)
+    verify_prehashed_unchecked(pubkey, sig, challenge)
 }
 
 /// Verify an ed25519 signature using a precomputed challenge hash `H(R || A || M)`.
@@ -159,23 +122,44 @@ fn verify_prehashed_unchecked(
     // SAFETY: Address is #[repr(transparent)] over [u8; 32].
     let pubkey_bytes: &[u8; 32] = unsafe { &*(pubkey as *const Address as *const [u8; 32]) };
 
-    // Build the [[u8; 32]; 2] scalar array in place so that the reduced `k`
-    // limbs can be written straight into the MSM input slot instead of
-    // materializing through a separate 32-byte stack temporary.
-    let mut scalars: [[u8; 32]; 2] = [*sig_s, [0u8; 32]];
-    scalar_from_bytes_mod_order_wide_into(challenge, &mut scalars[1]);
+    // Build the [[u8; 32]; 2] scalar array in place without zero-initializing slot 1.
+    let mut scalars = MaybeUninit::<[[u8; 32]; 2]>::uninit();
+    unsafe {
+        let ptr = scalars.as_mut_ptr() as *mut [u8; 32];
+        ptr.write(*sig_s);
+        scalar_from_bytes_mod_order_wide_into(challenge, &mut *ptr.add(1));
+    }
 
     let points = [NEG_G, *pubkey_bytes];
 
+    // Aligned 32-byte output buffer so the final 4x u64 comparison uses direct ldxdw loads.
+    let mut neg_R = MaybeUninit::<[u64; 4]>::uninit();
+
     // msm([s, k], [-G, A]) = s*(-G) + k*A = k*A - s*G = -(s*G - k*A) = -R
-    let neg_R =
-        multiscalar_multiply_edwards(&scalars, &points).ok_or(ProgramError::InvalidArgument)?;
+    let ok = unsafe {
+        multiscalar_multiply_edwards_into(
+            scalars.assume_init_ref(),
+            &points,
+            &mut *(neg_R.as_mut_ptr() as *mut [u8; 32]),
+        )
+    };
+    if !ok {
+        return Err(ProgramError::InvalidArgument);
+    }
 
-    // Negate sig_R (flip sign bit) to compare against -R.
-    let mut neg_sig_R = *sig_r;
-    neg_sig_R[31] ^= 0x80;
+    // Compare -R against sig_R with its sign bit (bit 63 of word 3) flipped.
+    let nr = unsafe { neg_R.assume_init() };
+    let sr = sig_r.as_ptr() as *const u64;
+    let diff = unsafe {
+        (u64::from_le(nr[0]) ^ u64::from_le(core::ptr::read_unaligned(sr)))
+            | (u64::from_le(nr[1]) ^ u64::from_le(core::ptr::read_unaligned(sr.add(1))))
+            | (u64::from_le(nr[2]) ^ u64::from_le(core::ptr::read_unaligned(sr.add(2))))
+            | (u64::from_le(nr[3])
+                ^ u64::from_le(core::ptr::read_unaligned(sr.add(3)))
+                ^ (1u64 << 63))
+    };
 
-    if neg_R == neg_sig_R {
+    if diff == 0 {
         Ok(())
     } else {
         Err(ProgramError::InvalidArgument)
@@ -199,26 +183,14 @@ pub fn verify_prehashed_strict(
     verify_prehashed_unchecked(pubkey, sig, challenge)
 }
 
-#[inline(always)]
-fn challenge<H: Hasher>(sig_r: &[u8; 32], pubkey: &Address, messagev: &[&[u8]]) -> [u8; 64] {
-    let mut hasher = H::new();
-    hasher.update(sig_r);
-    hasher.update(pubkey.as_ref());
-
-    for message in messagev {
-        hasher.update(message);
-    }
-
-    hasher.finalize()
-}
-
 #[cfg(test)]
 const G: [u8; 32] = [
     88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
     102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
 ];
 
-/// Canonical encodings of the eight small-order points.
+/// Canonical encodings of the eight small-order points (used by tests).
+#[cfg(test)]
 const EIGHT_TORSION: [[u8; 32]; 8] = [
     [
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -262,9 +234,58 @@ const EIGHT_TORSION: [[u8; 32]; 8] = [
     ],
 ];
 
+/// Fast dispatch check against the 8 canonical small-order points.
+/// Rejects >98% of keys on a single byte check (`point[0]`) without scanning a
+/// 256-byte table.
 #[inline(always)]
 fn is_canonical_small_order(point: &[u8; 32]) -> bool {
-    EIGHT_TORSION.contains(point)
+    const SIGN_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+
+    #[inline(always)]
+    fn read_words(p: &[u8; 32]) -> [u64; 4] {
+        let src = p.as_ptr() as *const u64;
+        // SAFETY: p is 32 bytes covering four possibly unaligned u64 slots.
+        unsafe {
+            [
+                u64::from_le(core::ptr::read_unaligned(src)),
+                u64::from_le(core::ptr::read_unaligned(src.add(1))),
+                u64::from_le(core::ptr::read_unaligned(src.add(2))),
+                u64::from_le(core::ptr::read_unaligned(src.add(3))),
+            ]
+        }
+    }
+
+    match point[0] {
+        0x00 => {
+            let [w0, w1, w2, w3] = read_words(point);
+            (w0 | w1 | w2 | (w3 & SIGN_MASK)) == 0
+        }
+        0x01 => {
+            let [w0, w1, w2, w3] = read_words(point);
+            ((w0 ^ 1) | w1 | w2 | w3) == 0
+        }
+        0xec => {
+            let [w0, w1, w2, w3] = read_words(point);
+            ((w0 ^ 0xffff_ffff_ffff_ffec) | !w1 | !w2 | (w3 ^ SIGN_MASK)) == 0
+        }
+        0x26 => {
+            let [w0, w1, w2, w3] = read_words(point);
+            ((w0 ^ 0xb027_b2c2_8f95_e826)
+                | (w1 ^ 0xf098_eff2_89f4_c345)
+                | (w2 ^ 0x3933_c6d3_05ac_dfd5)
+                | ((w3 & SIGN_MASK) ^ 0x05fc_536d_8802_38b1))
+                == 0
+        }
+        0xc7 => {
+            let [w0, w1, w2, w3] = read_words(point);
+            ((w0 ^ 0x4fd8_4d3d_706a_17c7)
+                | (w1 ^ 0x0f67_100d_760b_3cba)
+                | (w2 ^ 0xc6cc_392c_fa53_202a)
+                | ((w3 & SIGN_MASK) ^ 0x7a03_ac92_77fd_c74e))
+                == 0
+        }
+        _ => false,
+    }
 }
 
 /// Apply the RFC 8032 point-encoding checks not provided by dalek's field
@@ -355,8 +376,16 @@ fn validate_points_strict(pubkey: &[u8; 32], sig_r: &[u8; 32]) -> Result<(), Pro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hasher::{Hasher, Sha512};
     use curve25519_dalek::constants;
+    use sha2::{Digest, Sha512};
+
+    fn sha512_hashv(slices: &[&[u8]]) -> [u8; 64] {
+        let mut h = Sha512::new();
+        for s in slices {
+            h.update(s);
+        }
+        h.finalize().into()
+    }
 
     fn plus_p(y: u8, sign: u8) -> [u8; 32] {
         let mut bytes = [0xffu8; 32];
@@ -378,6 +407,16 @@ mod tests {
         for (expected, point) in EIGHT_TORSION.iter().zip(constants::EIGHT_TORSION) {
             assert_eq!(*expected, point.compress().to_bytes());
             assert!(is_canonical_small_order(expected));
+            // Flipping any single bit must match EIGHT_TORSION.contains().
+            for bit in 0..256 {
+                let mut mutated = *expected;
+                mutated[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(
+                    is_canonical_small_order(&mutated),
+                    EIGHT_TORSION.contains(&mutated),
+                    "mismatch for mutated torsion point bit {bit}"
+                );
+            }
         }
     }
 
@@ -498,23 +537,6 @@ mod tests {
 
         assert!(verify(&pubkey, &sig, &[b"hello world"]).is_ok());
         assert!(verify(&pubkey, &sig, &[b"not the right message"]).is_err());
-    }
-
-    #[test]
-    fn test_hello_world_with_hasher() {
-        let pubkey = Address::from([
-            73, 73, 170, 112, 75, 235, 154, 81, 203, 8, 44, 245, 233, 18, 204, 136, 162, 9, 233,
-            49, 154, 201, 171, 175, 47, 6, 223, 101, 105, 80, 95, 166,
-        ]);
-        let sig: [u8; 64] = [
-            164, 121, 89, 242, 88, 29, 80, 177, 104, 20, 102, 176, 48, 133, 68, 8, 105, 33, 58, 86,
-            28, 108, 198, 140, 160, 219, 62, 184, 154, 181, 140, 33, 35, 102, 183, 203, 111, 33,
-            55, 170, 180, 138, 92, 196, 185, 201, 122, 167, 15, 112, 9, 228, 226, 112, 111, 10,
-            142, 73, 85, 43, 81, 152, 204, 13,
-        ];
-
-        assert!(verify_with_hasher::<Sha512>(&pubkey, &sig, &[b"hello world"]).is_ok());
-        assert!(verify_with_hasher::<Sha512>(&pubkey, &sig, &[b"not the right message"]).is_err());
     }
 
     #[test]
@@ -651,7 +673,7 @@ mod tests {
         ];
 
         let message = &[0xaf, 0x82];
-        let challenge = Sha512::hashv(&[sig[..32].as_ref(), pubkey.as_ref(), message.as_ref()]);
+        let challenge = sha512_hashv(&[sig[..32].as_ref(), pubkey.as_ref(), message.as_ref()]);
         let wrong_challenge = [0u8; 64];
 
         assert!(verify_prehashed(&pubkey, &sig, &challenge).is_ok());
@@ -664,15 +686,17 @@ mod tests {
             164, 121, 89, 242, 88, 29, 80, 177, 104, 20, 102, 176, 48, 133, 68, 8, 105, 33, 58, 86,
             28, 108, 198, 140, 160, 219, 62, 184, 154, 181, 140, 33,
         ];
-        let pubkey = Address::from([
+        let pubkey_bytes = [
             73, 73, 170, 112, 75, 235, 154, 81, 203, 8, 44, 245, 233, 18, 204, 136, 162, 9, 233,
             49, 154, 201, 171, 175, 47, 6, 223, 101, 105, 80, 95, 166,
-        ]);
+        ];
         let messagev: &[&[u8]] = &[b"hello", b" ", b"world"];
 
-        let expected = Sha512::hashv(&[sig_r.as_ref(), pubkey.as_ref(), b"hello", b" ", b"world"]);
+        let expected = sha512_hashv(&[sig_r.as_ref(), pubkey_bytes.as_ref(), b"hello", b" ", b"world"]);
 
-        assert_eq!(challenge::<Sha512>(&sig_r, &pubkey, messagev), expected);
+        let mut got = MaybeUninit::<[u8; 64]>::uninit();
+        hash_challenge_into(&sig_r, &pubkey_bytes, messagev, &mut got).unwrap();
+        assert_eq!(unsafe { got.assume_init() }, expected);
     }
 
     /// RFC 8032 §7.1, TEST 1024: a 1023-byte message. Vectors 1 to 3 are the tests above.
@@ -785,7 +809,7 @@ mod tests {
             0xc7, 0xc6, 0x64, 0x31, 0xe0, 0x30, 0x3d, 0xca, 0x17, 0x9c, 0x13, 0x8a, 0xc1, 0x7a,
             0xd9, 0xbe, 0xf1, 0x17, 0x73, 0x31, 0xa7, 0x04,
         ];
-        let message = Sha512::hash(b"abc");
+        let message = sha512_hashv(&[b"abc"]);
         assert_eq!(
             message.as_slice(),
             &[

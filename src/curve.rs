@@ -16,17 +16,23 @@ mod imp {
     };
 
     #[inline(always)]
-    pub(crate) fn multiscalar_multiply_edwards(
-        scalars: &[[u8; 32]],
-        points: &[[u8; 32]],
-    ) -> Option<[u8; 32]> {
+    pub(crate) fn multiscalar_multiply_edwards_into(
+        scalars: &[[u8; 32]; 2],
+        points: &[[u8; 32]; 2],
+        out: &mut [u8; 32],
+    ) -> bool {
         let mut acc = EdwardsPoint::identity();
         for (s, p) in scalars.iter().zip(points.iter()) {
-            let scalar = Option::from(Scalar::from_canonical_bytes(*s))?;
-            let point = CompressedEdwardsY(*p).decompress()?;
+            let Some(scalar) = Option::<Scalar>::from(Scalar::from_canonical_bytes(*s)) else {
+                return false;
+            };
+            let Some(point) = CompressedEdwardsY(*p).decompress() else {
+                return false;
+            };
             acc = &acc + &(&scalar * &point);
         }
-        Some(acc.compress().to_bytes())
+        *out = acc.compress().to_bytes();
+        true
     }
 }
 
@@ -37,29 +43,22 @@ mod imp {
     };
 
     #[inline(always)]
-    pub(crate) fn multiscalar_multiply_edwards(
-        scalars: &[[u8; 32]],
-        points: &[[u8; 32]],
-    ) -> Option<[u8; 32]> {
-        // SAFETY: on success (result == 0) the syscall writes all 32 bytes
-        // of the output point, so the MaybeUninit is fully initialised.
-        let mut result_point = core::mem::MaybeUninit::<[u8; 32]>::uninit();
+    pub(crate) fn multiscalar_multiply_edwards_into(
+        scalars: &[[u8; 32]; 2],
+        points: &[[u8; 32]; 2],
+        out: &mut [u8; 32],
+    ) -> bool {
         let result = unsafe {
             sol_curve_multiscalar_mul(
                 CURVE25519_EDWARDS,
                 scalars.as_ptr() as *const u8,
                 points.as_ptr() as *const u8,
-                points.len() as u64,
-                result_point.as_mut_ptr() as *mut u8,
+                2,
+                out.as_mut_ptr(),
             )
         };
-
-        if result == 0 {
-            Some(unsafe { result_point.assume_init() })
-        } else {
-            None
-        }
+        result == 0
     }
 }
 
-pub(crate) use imp::multiscalar_multiply_edwards;
+pub(crate) use imp::multiscalar_multiply_edwards_into;

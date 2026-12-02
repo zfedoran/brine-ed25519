@@ -34,7 +34,7 @@ mod tests {
 
     #[test]
     fn test_verify() {
-        let mollusk = Mollusk::new(&[0x02; 32].into(), "target/deploy/brine_ed25519_test");
+        let mollusk = Mollusk::new(&[0x02; 32].into(), "target/deploy/brine_ed25519_hello_world");
 
         let result = mollusk.process_and_validate_instruction(
             &Instruction::new_with_bytes([0x02; 32].into(), &[], vec![]),
